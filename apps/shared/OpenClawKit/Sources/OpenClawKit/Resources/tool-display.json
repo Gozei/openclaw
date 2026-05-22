@@ -1105,6 +1105,13 @@
         "text",
         "channel"
       ]
+    },
+    "output_write": {
+      "emoji": "💾",
+      "title": "Output Write",
+      "detailKeys": [
+        "filename"
+      ]
     }
   }
 }
