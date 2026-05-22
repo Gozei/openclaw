@@ -691,6 +691,11 @@ export const TOOL_DISPLAY_CONFIG: ToolDisplayConfig = {
       title: "TTS",
       detailKeys: ["text", "channel"],
     },
+    output_write: {
+      emoji: "💾",
+      title: "Output Write",
+      detailKeys: ["filename"],
+    },
   },
 };
 

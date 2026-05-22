@@ -270,15 +270,19 @@ describe("loadImageFromRef", () => {
 });
 
 describe("detectAndLoadPromptImages", () => {
-  it("returns no images for non-vision models even when existing images are provided", async () => {
+  it("passes through existingImages for non-vision models without scanning prompt refs", async () => {
+    const existingImages = [{ type: "image" as const, data: "abc", mimeType: "image/png" }];
     const result = await detectAndLoadPromptImages({
       prompt: "ignore",
       workspaceDir: "/tmp",
       model: { input: ["text"] },
-      existingImages: [{ type: "image", data: "abc", mimeType: "image/png" }],
+      existingImages,
     });
 
-    expectNoPromptImages(result);
+    // No prompt refs detected, but caller-provided images must be preserved.
+    // Gateway already validated these images as approved for this model.
+    expect(result.detectedRefs).toHaveLength(0);
+    expect(result.images).toEqual(existingImages);
   });
 
   it("returns no detected refs when prompt has no image references", async () => {

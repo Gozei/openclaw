@@ -484,10 +484,12 @@ export async function detectAndLoadPromptImages(params: {
   loadedCount: number;
   skippedCount: number;
 }> {
-  // If model doesn't support images, return empty results
+  // If model doesn't support image detection from prompt refs, skip scanning.
+  // Still pass through any existingImages provided by the caller (e.g. Gateway
+  // already validated and approved them as inline base64 for this model).
   if (!modelSupportsImages(params.model)) {
     return {
-      images: [],
+      images: params.existingImages ?? [],
       detectedRefs: [],
       loadedCount: 0,
       skippedCount: 0,
