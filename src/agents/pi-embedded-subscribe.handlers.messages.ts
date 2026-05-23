@@ -298,6 +298,148 @@ export function handleMessageStart(
   void ctx.params.onAssistantMessageStart?.();
 }
 
+/**
+ * Surface model "thinking" / reasoning phase as a visible activity card so the
+ * gateway WS does not stay silent for the full duration of extended reasoning
+ * (can be 30s+ for reasoning-capable models like GLM 5.x, Claude 3.7 thinking,
+ * etc.). Reuses the `stream: "item"` `kind: "analysis"` channel which existing
+ * renderers (Control UI, ClawX) already handle, so no client change required.
+ *
+ * Stable itemId derived from runId means multiple thinking_delta calls dedupe
+ * to the same card; we only emit start/end transitions, not per-delta updates,
+ * to keep this lightweight.
+ */
+function emitThinkingItemEvent(
+  ctx: EmbeddedPiSubscribeContext,
+  evtType: "thinking_start" | "thinking_delta" | "thinking_end",
+): void {
+  const itemId = `thinking:${ctx.params.runId}`;
+  if (evtType === "thinking_start" || evtType === "thinking_delta") {
+    if (ctx.state.itemActiveIds.has(itemId)) {
+      return;
+    }
+    ctx.state.itemActiveIds.add(itemId);
+    ctx.state.itemStartedCount += 1;
+    const itemData = {
+      itemId,
+      phase: "start" as const,
+      kind: "analysis" as const,
+      status: "running" as const,
+      title: "Thinking",
+      name: "thinking",
+      startedAt: Date.now(),
+    };
+    emitAgentEvent({
+      runId: ctx.params.runId,
+      stream: "item",
+      data: itemData,
+      ...(ctx.params.sessionKey ? { sessionKey: ctx.params.sessionKey } : {}),
+    });
+    void ctx.params.onAgentEvent?.({
+      stream: "item",
+      data: itemData,
+    });
+    return;
+  }
+  // thinking_end
+  if (!ctx.state.itemActiveIds.has(itemId)) {
+    return;
+  }
+  ctx.state.itemActiveIds.delete(itemId);
+  ctx.state.itemCompletedCount += 1;
+  const itemData = {
+    itemId,
+    phase: "end" as const,
+    kind: "analysis" as const,
+    status: "completed" as const,
+    title: "Thinking",
+    name: "thinking",
+    endedAt: Date.now(),
+  };
+  emitAgentEvent({
+    runId: ctx.params.runId,
+    stream: "item",
+    data: itemData,
+    ...(ctx.params.sessionKey ? { sessionKey: ctx.params.sessionKey } : {}),
+  });
+  void ctx.params.onAgentEvent?.({
+    stream: "item",
+    data: itemData,
+  });
+}
+
+/**
+ * Bridge the silence between the model deciding to call a tool and the agent
+ * runtime actually executing it.
+ *
+ * pi-agent-core emits `toolcall_start` / `toolcall_delta` / `toolcall_end`
+ * inside `message_update` as the assistant streams a tool_use block. Until the
+ * tool_use is fully assembled the agent runner does not fire
+ * `tool_execution_start`, so without this bridge the gateway emits nothing for
+ * the full duration of tool-arg streaming (can be 30s+ for large file writes).
+ * We surface an early `stream: "item"` `phase: "start"` carrying just the tool
+ * name so clients can render a "running" tool card immediately. The canonical
+ * `handleToolExecutionStart` then transitions the same item to
+ * `phase: "update"` with full meta once args are parsed.
+ */
+function handleToolCallStreamUpdate(
+  ctx: EmbeddedPiSubscribeContext,
+  evt: AgentEvent & { message: AgentMessage },
+  evtType: "toolcall_start" | "toolcall_delta" | "toolcall_end",
+  assistantRecord: Record<string, unknown> | undefined,
+): void {
+  if (evtType !== "toolcall_start") {
+    return;
+  }
+  const rawContentIndex = assistantRecord?.contentIndex;
+  const contentIndex =
+    typeof rawContentIndex === "number" && Number.isInteger(rawContentIndex) && rawContentIndex >= 0
+      ? rawContentIndex
+      : undefined;
+  const content = (evt.message as { content?: unknown } | undefined)?.content;
+  if (!Array.isArray(content) || contentIndex === undefined || contentIndex >= content.length) {
+    return;
+  }
+  const block = content[contentIndex] as
+    | { type?: unknown; id?: unknown; name?: unknown }
+    | undefined;
+  if (!block || block.type !== "toolCall") {
+    return;
+  }
+  const toolCallId = typeof block.id === "string" ? block.id.trim() : "";
+  if (!toolCallId) {
+    return;
+  }
+  const toolName = typeof block.name === "string" ? block.name.trim() : "";
+  const itemId = `tool:${toolCallId}`;
+  if (ctx.state.itemActiveIds.has(itemId)) {
+    return;
+  }
+  ctx.state.itemActiveIds.add(itemId);
+  ctx.state.itemStartedCount += 1;
+  const displayName = toolName || "tool";
+  const itemData = {
+    itemId,
+    phase: "start" as const,
+    kind: "tool" as const,
+    status: "running" as const,
+    name: displayName,
+    title: displayName,
+    toolCallId,
+    startedAt: Date.now(),
+  };
+  emitAgentEvent({
+    runId: ctx.params.runId,
+    stream: "item",
+    data: itemData,
+    ...(ctx.params.sessionKey ? { sessionKey: ctx.params.sessionKey } : {}),
+  });
+  void ctx.params.onAgentEvent?.({
+    stream: "item",
+    data: itemData,
+  });
+}
+
 export function handleMessageUpdate(
   ctx: EmbeddedPiSubscribeContext,
   evt: AgentEvent & { message: AgentMessage; assistantMessageEvent?: unknown },
@@ -338,17 +480,28 @@ export function handleMessageUpdate(
       delta: thinkingDelta,
       content: thinkingContent,
     });
-    if (ctx.state.streamReasoning) {
-      // Prefer full partial-message thinking when available; fall back to event payloads.
-      const partialThinking = extractAssistantThinking(msg);
-      ctx.emitReasoningStream(partialThinking || thinkingContent || thinkingDelta);
-    }
+    // Surface a visible "thinking" item to WS clients (ClawX, Control UI, etc.)
+    // independent of `streamReasoning` (which only gates IM-channel reply
+    // broadcast). Reasoning-capable models can take 30s+ before producing any
+    // other event; without this the gateway stays silent and the renderer
+    // shows nothing until the model commits to a tool call or text reply.
+    emitThinkingItemEvent(ctx, evtType);
+    // Prefer full partial-message thinking when available; fall back to event payloads.
+    // emitReasoningStream internally guards WS broadcast (always on) vs IM-channel
+    // forwarding (gated by streamReasoning), so we always feed it.
+    const partialThinking = extractAssistantThinking(msg);
+    ctx.emitReasoningStream(partialThinking || thinkingContent || thinkingDelta);
     if (evtType === "thinking_end") {
       if (!ctx.state.reasoningStreamOpen) {
         openReasoningStream(ctx);
       }
       emitReasoningEnd(ctx);
     }
+    return;
+  }
+
+  if (evtType === "toolcall_start" || evtType === "toolcall_delta" || evtType === "toolcall_end") {
+    handleToolCallStreamUpdate(ctx, evt, evtType, assistantRecord);
     return;
   }
 
@@ -407,10 +560,9 @@ export function handleMessageUpdate(
     }
   }
 
-  if (ctx.state.streamReasoning) {
-    // Handle partial <think> tags: stream whatever reasoning is visible so far.
-    ctx.emitReasoningStream(extractThinkingFromTaggedStream(ctx.state.deltaBuffer));
-  }
+  // Handle partial <think> tags: stream whatever reasoning is visible so far.
+  // WS broadcast is always on inside emitReasoningStream; IM forwarding is gated.
+  ctx.emitReasoningStream(extractThinkingFromTaggedStream(ctx.state.deltaBuffer));
   const next =
     phaseAwareVisibleText ||
     (deliveryPhase === "final_answer"
@@ -733,7 +885,9 @@ export function handleMessageEnd(
   if (!shouldEmitReasoningBeforeAnswer) {
     maybeEmitReasoning();
   }
-  if (!ctx.params.silentExpected && ctx.state.streamReasoning && rawThinking) {
+  // emitReasoningStream internally splits: WS broadcast always runs; IM-channel
+  // forwarding (params.onReasoningStream) is gated by state.streamReasoning.
+  if (!ctx.params.silentExpected && rawThinking) {
     ctx.emitReasoningStream(rawThinking);
   }
 

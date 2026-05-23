@@ -687,9 +687,6 @@ export function subscribeEmbeddedPiSession(params: SubscribeEmbeddedPiSessionPar
     if (params.silentExpected) {
       return;
     }
-    if (!state.streamReasoning || !params.onReasoningStream) {
-      return;
-    }
     const formatted = formatReasoningMessage(text);
     if (!formatted) {
       return;
@@ -703,7 +700,12 @@ export function subscribeEmbeddedPiSession(params: SubscribeEmbeddedPiSessionPar
     const delta = formatted.startsWith(prior) ? formatted.slice(prior.length) : formatted;
     state.lastStreamedReasoning = formatted;
 
-    // Broadcast thinking event to WebSocket clients in real-time
+    // Broadcast thinking event to WebSocket clients in real-time — always on
+    // when the model produces reasoning, independent of IM-channel forwarding.
+    // Renderers (ClawX, Control UI) consume `stream: "thinking"` to render the
+    // folded reasoning block live; gating this on `onReasoningStream` would
+    // leave WS clients without reasoning whenever the inbound channel has no
+    // IM-typing wiring (e.g. chat.send from a webchat client).
     emitAgentEvent({
       runId: params.runId,
       stream: "thinking",
@@ -713,9 +715,13 @@ export function subscribeEmbeddedPiSession(params: SubscribeEmbeddedPiSessionPar
       },
     });
 
-    void params.onReasoningStream({
-      text: formatted,
-    });
+    // IM-channel reply forwarding stays opt-in: only invoke the caller-supplied
+    // callback when reasoning streaming is explicitly enabled for this run.
+    if (state.streamReasoning && params.onReasoningStream) {
+      void params.onReasoningStream({
+        text: formatted,
+      });
+    }
   };
 
   const resetForCompactionRetry = () => {
