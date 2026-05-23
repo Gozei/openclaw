@@ -202,6 +202,12 @@ export type ChatRunState = {
   deltaSentAt: Map<string, number>;
   /** Length of text at the time of the last broadcast, used to avoid duplicate flushes. */
   deltaLastBroadcastLen: Map<string, number>;
+  /**
+   * Cumulative reasoning/thinking text per clientRunId. Mirrors the `stream: "thinking"`
+   * agent events so chat-message broadcasts can carry a thinking block alongside text,
+   * making live streaming and persisted history render identically.
+   */
+  reasoningBuffers: Map<string, string>;
   abortedRuns: Map<string, number>;
   clear: () => void;
 };
@@ -212,6 +218,7 @@ export function createChatRunState(): ChatRunState {
   const buffers = new Map<string, string>();
   const deltaSentAt = new Map<string, number>();
   const deltaLastBroadcastLen = new Map<string, number>();
+  const reasoningBuffers = new Map<string, string>();
   const abortedRuns = new Map<string, number>();
 
   const clear = () => {
@@ -220,6 +227,7 @@ export function createChatRunState(): ChatRunState {
     buffers.clear();
     deltaSentAt.clear();
     deltaLastBroadcastLen.clear();
+    reasoningBuffers.clear();
     abortedRuns.clear();
   };
 
@@ -229,6 +237,7 @@ export function createChatRunState(): ChatRunState {
     buffers,
     deltaSentAt,
     deltaLastBroadcastLen,
+    reasoningBuffers,
     abortedRuns,
     clear,
   };
@@ -492,6 +501,32 @@ export function createAgentEventHandler({
     chatRunState.buffers.delete(clientRunId);
     chatRunState.deltaSentAt.delete(clientRunId);
     chatRunState.deltaLastBroadcastLen.delete(clientRunId);
+    chatRunState.reasoningBuffers.delete(clientRunId);
+  };
+
+  /**
+   * Build the assistant message content array for chat-message broadcasts.
+   *
+   * When the model emitted reasoning/thinking for this run, prepend a
+   * `{ type: "thinking", text }` block before the `{ type: "text", text }`
+   * block. Wire shape uses `text` for both block types — the history loadback
+   * path (sanitizeChatHistoryContentBlock) translates pi-ai's persisted
+   * `block.thinking` to `block.text` so live streaming and chat.history render
+   * identically on the client.
+   */
+  const buildChatMessageContent = (
+    clientRunId: string,
+    text: string,
+  ): Array<Record<string, unknown>> => {
+    const reasoning = chatRunState.reasoningBuffers.get(clientRunId) ?? "";
+    const blocks: Array<Record<string, unknown>> = [];
+    if (reasoning) {
+      blocks.push({ type: "thinking", text: reasoning });
+    }
+    if (text) {
+      blocks.push({ type: "text", text });
+    }
+    return blocks;
   };
 
   const clearPendingTerminalLifecycleError = (runId: string) => {
@@ -740,7 +775,7 @@ export function createAgentEventHandler({
       state: "delta" as const,
       message: {
         role: "assistant",
-        content: [{ type: "text", text: mergedText }],
+        content: buildChatMessageContent(clientRunId, mergedText),
         timestamp: now,
       },
     };
@@ -797,7 +832,7 @@ export function createAgentEventHandler({
       state: "delta" as const,
       message: {
         role: "assistant",
-        content: [{ type: "text", text }],
+        content: buildChatMessageContent(clientRunId, text),
         timestamp: now,
       },
     };
@@ -823,11 +858,22 @@ export function createAgentEventHandler({
     // suppressed the most recent chunk, leaving the client with stale text.
     // Only flush if the buffer has grown since the last broadcast to avoid duplicates.
     flushBufferedChatDeltaIfNeeded(sessionKey, clientRunId, sourceRunId, seq);
+    // Snapshot reasoning before deleting buffers so the final message can carry it.
+    const finalReasoning = chatRunState.reasoningBuffers.get(clientRunId) ?? "";
     chatRunState.deltaLastBroadcastLen.delete(clientRunId);
     chatRunState.rawBuffers.delete(clientRunId);
     chatRunState.buffers.delete(clientRunId);
     chatRunState.deltaSentAt.delete(clientRunId);
+    chatRunState.reasoningBuffers.delete(clientRunId);
     if (jobState === "done") {
+      const hasVisibleText = Boolean(text) && !shouldSuppressSilent;
+      const finalContent: Array<Record<string, unknown>> = [];
+      if (finalReasoning) {
+        finalContent.push({ type: "thinking", text: finalReasoning });
+      }
+      if (hasVisibleText) {
+        finalContent.push({ type: "text", text });
+      }
       const payload = {
         runId: clientRunId,
         sessionKey,
@@ -835,10 +881,10 @@ export function createAgentEventHandler({
         state: "final" as const,
         ...(stopReason && { stopReason }),
         message:
-          text && !shouldSuppressSilent
+          finalContent.length > 0
             ? {
                 role: "assistant",
-                content: [{ type: "text", text }],
+                content: finalContent,
                 timestamp: Date.now(),
               }
             : undefined,
@@ -986,6 +1032,41 @@ export function createAgentEventHandler({
       }
       if (!isAborted && evt.stream === "assistant" && typeof evt.data?.text === "string") {
         emitChatDelta(sessionKey, clientRunId, evt.runId, evt.seq, evt.data.text, evt.data.delta);
+      }
+      // Mirror `stream: "thinking"` cumulative reasoning into the chat-message
+      // channel so live streaming and persisted history render identically.
+      // The existing notification event (stream:"thinking") is preserved for
+      // renderer UI signals (folding indicator, status) — we additionally
+      // surface the same reasoning text as a `{ type: "thinking", text }`
+      // content block in the chat-message snapshot.
+      if (!isAborted && evt.stream === "thinking" && typeof evt.data?.text === "string") {
+        const reasoningText = evt.data.text;
+        const previousReasoning = chatRunState.reasoningBuffers.get(clientRunId) ?? "";
+        if (reasoningText !== previousReasoning) {
+          chatRunState.reasoningBuffers.set(clientRunId, reasoningText);
+          // Emit a chat-message delta that carries the updated reasoning + the
+          // current text buffer (may be empty during pure-reasoning phase).
+          const currentText = chatRunState.buffers.get(clientRunId) ?? "";
+          const now = Date.now();
+          const last = chatRunState.deltaSentAt.get(clientRunId) ?? 0;
+          // Honor the same 150 ms throttle as text deltas to avoid flooding WS.
+          if (now - last >= 150) {
+            chatRunState.deltaSentAt.set(clientRunId, now);
+            const payload = {
+              runId: clientRunId,
+              sessionKey,
+              seq: evt.seq,
+              state: "delta" as const,
+              message: {
+                role: "assistant",
+                content: buildChatMessageContent(clientRunId, currentText),
+                timestamp: now,
+              },
+            };
+            broadcast("chat", payload, { dropIfSlow: true });
+            nodeSendToSession(sessionKey, "chat", payload);
+          }
+        }
       }
     }
 
