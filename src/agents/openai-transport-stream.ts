@@ -238,6 +238,7 @@ function convertResponsesMessages(
     model,
     normalizeToolCallId,
   );
+  const pendingFunctionCallIds = new Set<string>();
   const includeSystemPrompt = options?.includeSystemPrompt ?? true;
   if (includeSystemPrompt && context.systemPrompt) {
     messages.push({
@@ -310,6 +311,9 @@ function convertResponsesMessages(
                 ? block.arguments
                 : JSON.stringify(block.arguments ?? {}),
           });
+          if (callId) {
+            pendingFunctionCallIds.add(callId);
+          }
         }
       }
       if (output.length > 0) {
@@ -322,6 +326,9 @@ function convertResponsesMessages(
         .join("\n");
       const hasImages = msg.content.some((item) => item.type === "image");
       const [callId] = msg.toolCallId.split("|");
+      if (!callId || !pendingFunctionCallIds.has(callId)) {
+        continue;
+      }
       messages.push({
         type: "function_call_output",
         call_id: callId,
@@ -341,6 +348,7 @@ function convertResponsesMessages(
               ] as ResponseFunctionCallOutputItemList)
             : sanitizeTransportPayloadText(textResult || "(see attached image)"),
       });
+      pendingFunctionCallIds.delete(callId);
     }
     msgIndex += 1;
   }

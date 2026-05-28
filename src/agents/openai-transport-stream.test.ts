@@ -1567,6 +1567,42 @@ describe("openai transport stream", () => {
     expect(functionCall?.arguments).toBe("not valid json");
   });
 
+  it("does not serialize orphan tool results as Responses function_call_output items", () => {
+    const params = buildOpenAIResponsesParams(
+      {
+        id: "gpt-5.4",
+        name: "GPT-5.4",
+        api: "openai-responses",
+        provider: "openai",
+        baseUrl: "https://api.openai.com/v1",
+        reasoning: true,
+        input: ["text"],
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+        contextWindow: 200000,
+        maxTokens: 8192,
+      } satisfies Model<"openai-responses">,
+      {
+        systemPrompt: "system",
+        messages: [
+          {
+            role: "toolResult",
+            toolCallId: "call_orphan",
+            toolName: "exec",
+            content: [{ type: "text", text: "late output" }],
+            isError: false,
+            timestamp: 1,
+          },
+        ],
+        tools: [],
+      } as never,
+      undefined,
+    ) as {
+      input?: Array<{ type?: string }>;
+    };
+
+    expect(params.input?.some((item) => item.type === "function_call_output")).toBe(false);
+  });
+
   it("does not send tool_choice when tools are provided but toolChoice option is not set", () => {
     const params = buildOpenAICompletionsParams(
       {

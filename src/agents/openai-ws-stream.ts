@@ -48,6 +48,7 @@ import {
   type FunctionToolDefinition,
   type OpenAIResponsesAssistantPhase,
   type OpenAIWebSocketManagerOptions,
+  type ResponseObject,
 } from "./openai-ws-connection.js";
 import {
   buildAssistantMessageFromResponse,
@@ -84,6 +85,8 @@ interface WsSession {
   /** Session-scoped cool-down after repeated websocket failures. */
   degradedUntil: number | null;
   degradeCooldownMs: number;
+  /** Function call IDs from the last completed Responses turn awaiting tool results. */
+  pendingToolCallIds: Set<string>;
 }
 
 function resolveOpenAIWebSocketStrictToolSetting(
@@ -301,9 +304,24 @@ function resetWsSession(params: {
   params.session.everConnected = false;
   params.session.warmUpAttempted = false;
   params.session.broken = false;
+  params.session.pendingToolCallIds.clear();
   if (!params.preserveDegradeUntil) {
     params.session.degradedUntil = null;
   }
+}
+
+function collectResponseFunctionCallIds(response: ResponseObject): Set<string> {
+  const ids = new Set<string>();
+  for (const item of response.output ?? []) {
+    if (item.type !== "function_call") {
+      continue;
+    }
+    const callId = typeof item.call_id === "string" ? item.call_id.trim() : "";
+    if (callId) {
+      ids.add(callId);
+    }
+  }
+  return ids;
 }
 
 function markWsSessionDegraded(session: WsSession): void {
@@ -702,6 +720,7 @@ export function createOpenAIWebSocketStreamFn(
             broken: false,
             degradedUntil: null,
             degradeCooldownMs: wsSessionPolicy.degradeCooldownMs,
+            pendingToolCallIds: new Set(),
           };
           wsRegistry.set(sessionId, session);
         } else if (session.managerConfigSignature !== managerConfigSignature) {
@@ -857,6 +876,7 @@ export function createOpenAIWebSocketStreamFn(
           model,
           previousResponseId: session.manager.previousResponseId,
           lastContextLength: session.lastContextLength,
+          pendingToolCallIds: session.pendingToolCallIds,
         });
 
         if (turnInput.mode === "incremental_tool_results") {
@@ -1129,6 +1149,7 @@ export function createOpenAIWebSocketStreamFn(
                 emittedTextByPart.clear();
                 cleanup();
                 session.lastContextLength = capturedContextLength;
+                session.pendingToolCallIds = collectResponseFunctionCallIds(event.response);
                 const assistantMsg = buildAssistantMessageFromResponse(event.response, {
                   api: model.api,
                   provider: model.provider,

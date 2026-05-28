@@ -35,6 +35,10 @@ export type PlannedTurnInput = {
   previousResponseId?: string;
   mode: "incremental_tool_results" | "full_context_initial" | "full_context_restart";
 };
+type ConvertMessagesToInputItemsOptions = {
+  allowedFunctionCallIds?: ReadonlySet<string>;
+  filterOrphanToolResults?: boolean;
+};
 
 function toNonEmptyString(value: unknown): string | null {
   if (typeof value !== "string") {
@@ -208,6 +212,15 @@ function decodeToolCallReplayId(value: unknown): ToolCallReplayId | null {
   };
 }
 
+function getToolResultReplayId(message: Message): ToolCallReplayId | null {
+  const m = message as AnyMessage & {
+    toolCallId?: unknown;
+    toolUseId?: unknown;
+  };
+  const toolCallId = toNonEmptyString(m.toolCallId) ?? toNonEmptyString(m.toolUseId);
+  return toolCallId ? decodeToolCallReplayId(toolCallId) : null;
+}
+
 function extractReasoningSummaryText(value: unknown): string {
   if (typeof value === "string") {
     return value.trim();
@@ -270,6 +283,7 @@ export function planTurnInput(params: {
   model: ReplayModelInfo;
   previousResponseId: string | null;
   lastContextLength: number;
+  pendingToolCallIds?: ReadonlySet<string>;
 }): PlannedTurnInput {
   if (params.previousResponseId && params.lastContextLength > 0) {
     const newMessages = params.context.messages.slice(params.lastContextLength);
@@ -277,29 +291,52 @@ export function planTurnInput(params: {
       (message) => (message as AnyMessage).role === "toolResult",
     );
     if (toolResults.length > 0) {
+      const pendingToolCallIds = params.pendingToolCallIds;
+      if (pendingToolCallIds) {
+        const confirmedToolResults = toolResults.filter((message) => {
+          const replayId = getToolResultReplayId(message);
+          return replayId ? pendingToolCallIds.has(replayId.callId) : false;
+        });
+        if (confirmedToolResults.length !== toolResults.length) {
+          return {
+            mode: "full_context_restart",
+            inputItems: convertMessagesToInputItems(params.context.messages, params.model, {
+              filterOrphanToolResults: true,
+            }),
+          };
+        }
+      }
       return {
         mode: "incremental_tool_results",
         previousResponseId: params.previousResponseId,
-        inputItems: convertMessagesToInputItems(toolResults, params.model),
+        inputItems: convertMessagesToInputItems(toolResults, params.model, {
+          allowedFunctionCallIds: pendingToolCallIds,
+        }),
       };
     }
     return {
       mode: "full_context_restart",
-      inputItems: convertMessagesToInputItems(params.context.messages, params.model),
+      inputItems: convertMessagesToInputItems(params.context.messages, params.model, {
+        filterOrphanToolResults: true,
+      }),
     };
   }
 
   return {
     mode: "full_context_initial",
-    inputItems: convertMessagesToInputItems(params.context.messages, params.model),
+    inputItems: convertMessagesToInputItems(params.context.messages, params.model, {
+      filterOrphanToolResults: true,
+    }),
   };
 }
 
 export function convertMessagesToInputItems(
   messages: Message[],
   modelOverride?: ReplayModelInfo,
+  options?: ConvertMessagesToInputItemsOptions,
 ): InputItem[] {
   const items: InputItem[] = [];
+  const pendingFunctionCallIds = new Set<string>();
 
   for (const msg of messages) {
     const m = msg as AnyMessage & {
@@ -408,6 +445,7 @@ export function convertMessagesToInputItems(
                 ? block.arguments
                 : JSON.stringify(block.arguments ?? {}),
           });
+          pendingFunctionCallIds.add(replayId.callId);
         }
 
         pushAssistantText(currentTextPhase);
@@ -431,12 +469,14 @@ export function convertMessagesToInputItems(
       continue;
     }
 
-    const toolCallId = toNonEmptyString(m.toolCallId) ?? toNonEmptyString(m.toolUseId);
-    if (!toolCallId) {
+    const replayId = getToolResultReplayId(msg);
+    if (!replayId) {
       continue;
     }
-    const replayId = decodeToolCallReplayId(toolCallId);
-    if (!replayId) {
+    if (options?.allowedFunctionCallIds && !options.allowedFunctionCallIds.has(replayId.callId)) {
+      continue;
+    }
+    if (options?.filterOrphanToolResults && !pendingFunctionCallIds.has(replayId.callId)) {
       continue;
     }
     const parts = Array.isArray(m.content) ? contentToOpenAIParts(m.content, modelOverride) : [];
@@ -447,6 +487,7 @@ export function convertMessagesToInputItems(
       call_id: replayId.callId,
       output: textOutput || (imageParts.length > 0 ? "(see attached image)" : ""),
     });
+    pendingFunctionCallIds.delete(replayId.callId);
     if (imageParts.length > 0) {
       items.push({
         type: "message",

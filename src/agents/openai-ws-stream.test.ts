@@ -1507,6 +1507,74 @@ describe("planTurnInput", () => {
     ]);
   });
 
+  it("restarts instead of sending incremental tool results that are not pending", () => {
+    const context = {
+      systemPrompt: "You are helpful.",
+      messages: [
+        userMsg("Run ls"),
+        assistantMsg([], [{ id: "call_1|fc_1", name: "exec", args: { cmd: "ls" } }]),
+        toolResultMsg("call_1|fc_1", "file.txt"),
+      ] as Parameters<typeof convertMessagesToInputItems>[0],
+      tools: [],
+    };
+
+    const turnInput = planTurnInput({
+      context,
+      model: replayModel,
+      previousResponseId: "resp_prev",
+      lastContextLength: 2,
+      pendingToolCallIds: new Set(["call_other"]),
+    });
+
+    expect(turnInput.mode).toBe("full_context_restart");
+    expect(turnInput.previousResponseId).toBeUndefined();
+    expect(turnInput.inputItems).toEqual([
+      { type: "message", role: "user", content: "Run ls" },
+      {
+        type: "function_call",
+        id: "fc_1",
+        call_id: "call_1",
+        name: "exec",
+        arguments: JSON.stringify({ cmd: "ls" }),
+      },
+      {
+        type: "function_call_output",
+        call_id: "call_1",
+        output: "file.txt",
+      },
+    ]);
+  });
+
+  it("sends incremental tool results only when they match pending calls", () => {
+    const context = {
+      systemPrompt: "You are helpful.",
+      messages: [
+        userMsg("Run ls"),
+        assistantMsg([], [{ id: "call_1|fc_1", name: "exec", args: { cmd: "ls" } }]),
+        toolResultMsg("call_1|fc_1", "file.txt"),
+      ] as Parameters<typeof convertMessagesToInputItems>[0],
+      tools: [],
+    };
+
+    const turnInput = planTurnInput({
+      context,
+      model: replayModel,
+      previousResponseId: "resp_prev",
+      lastContextLength: 2,
+      pendingToolCallIds: new Set(["call_1"]),
+    });
+
+    expect(turnInput.mode).toBe("incremental_tool_results");
+    expect(turnInput.previousResponseId).toBe("resp_prev");
+    expect(turnInput.inputItems).toEqual([
+      {
+        type: "function_call_output",
+        call_id: "call_1",
+        output: "file.txt",
+      },
+    ]);
+  });
+
   it("restarts with full context when follow-up turns have no new tool results", () => {
     const turn1Response = {
       id: "resp_turn1_reasoning",
@@ -2623,8 +2691,8 @@ describe("createOpenAIWebSocketStreamFn", () => {
       systemPrompt: "You are helpful.",
       messages: [
         userMsg("Run ls"),
-        assistantMsg([], [{ id: "call_1", name: "exec", args: { cmd: "ls" } }]),
-        toolResultMsg("call_1", "file.txt"),
+        assistantMsg([], [{ id: "call_abc|item_2", name: "exec", args: { cmd: "ls" } }]),
+        toolResultMsg("call_abc|item_2", "file.txt"),
       ] as Parameters<typeof convertMessagesToInputItems>[0],
       tools: [],
     };
