@@ -621,6 +621,11 @@ export const TOOL_DISPLAY_CONFIG: ToolDisplayConfig = {
       title: "Apply Patch",
       detailKeys: [],
     },
+    output_write: {
+      emoji: "💾",
+      title: "Output Write",
+      detailKeys: ["filename", "mimeType"],
+    },
     image: {
       emoji: "🖼️",
       title: "Image",

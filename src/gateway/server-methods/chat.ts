@@ -690,8 +690,16 @@ function sanitizeChatHistoryContentBlock(
   }
   if (typeof entry.thinking === "string") {
     const res = truncateChatHistoryText(entry.thinking, maxChars);
-    entry.thinking = res.text;
-    changed ||= res.truncated;
+    // Translate persisted pi-ai shape `{ thinking }` to the wire shape `{ text }`
+    // so chat.history loadback matches live chat-message streaming on the client.
+    if (entry.type === "thinking") {
+      entry.text = res.text;
+      delete entry.thinking;
+      changed = true;
+    } else {
+      entry.thinking = res.text;
+      changed ||= res.truncated;
+    }
   }
   if ("thinkingSignature" in entry) {
     delete entry.thinkingSignature;

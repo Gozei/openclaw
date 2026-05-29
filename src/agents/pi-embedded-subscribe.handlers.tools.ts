@@ -613,9 +613,16 @@ export function handleToolExecutionStart(
         args: args as Record<string, unknown>,
       },
     });
+    const itemId = buildToolItemId(toolCallId);
+    // handleMessageUpdate may have already emitted an early item:start when the
+    // model first streamed `toolcall_start` (gives clients a tool card during
+    // the long arg-streaming phase). Transition that item to "update" with
+    // full meta instead of double-emitting "start", which would double-count
+    // itemStartedCount in the run state.
+    const alreadyStarted = ctx.state.itemActiveIds.has(itemId);
     const itemData: AgentItemEventData = {
-      itemId: buildToolItemId(toolCallId),
-      phase: "start",
+      itemId,
+      phase: alreadyStarted ? "update" : "start",
       kind: "tool",
       title: buildToolItemTitle(toolName, meta),
       status: "running",
