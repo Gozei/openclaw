@@ -1,4 +1,4 @@
-import { streamSimple } from "@mariozechner/pi-ai";
+import { streamSimple, type AssistantMessage } from "@mariozechner/pi-ai";
 import { describe, expect, it, vi } from "vitest";
 import type { OpenClawConfig } from "../../../config/config.js";
 import { appendBootstrapPromptWarning } from "../../bootstrap-budget.js";
@@ -9,6 +9,7 @@ import {
   composeSystemPromptWithHookContext,
   decodeHtmlEntitiesInObject,
   mergeOrphanedTrailingUserPrompt,
+  maybeAppendExternalAbortAssistantFallback,
   prependSystemPromptAddition,
   resetEmbeddedAgentBaseStreamFnCacheForTest,
   resolveEmbeddedAgentBaseStreamFn,
@@ -55,6 +56,109 @@ async function invokeWrappedTestStream(
   const wrappedFn = wrap(baseFn);
   return await Promise.resolve(wrappedFn({} as never, {} as never, {} as never));
 }
+
+function makeAssistantMessage(overrides: Partial<AssistantMessage> = {}): AssistantMessage {
+  return {
+    role: "assistant",
+    content: [],
+    api: "openai-responses",
+    provider: "openai",
+    model: "gpt-test",
+    usage: {
+      input: 0,
+      output: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+      totalTokens: 0,
+      cost: {
+        input: 0,
+        output: 0,
+        cacheRead: 0,
+        cacheWrite: 0,
+        total: 0,
+      },
+    },
+    stopReason: "aborted",
+    timestamp: 1,
+    ...overrides,
+  };
+}
+
+describe("maybeAppendExternalAbortAssistantFallback", () => {
+  it("appends an aborted assistant with streamed visible text when the provider wrote none", () => {
+    const appendMessage = vi.fn();
+
+    const result = maybeAppendExternalAbortAssistantFallback({
+      externalAbort: true,
+      timedOut: false,
+      assistantTexts: ["  partial answer  ", "", "next paragraph"],
+      provider: "anthropic",
+      modelId: "sonnet-4.6",
+      modelApi: "anthropic",
+      appendMessage,
+      now: 123,
+    });
+
+    expect(result).toMatchObject({
+      role: "assistant",
+      content: [{ type: "text", text: "partial answer\n\nnext paragraph" }],
+      stopReason: "aborted",
+      provider: "anthropic",
+      model: "sonnet-4.6",
+      api: "anthropic",
+      timestamp: 123,
+      usage: {
+        input: 0,
+        output: 0,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 0,
+      },
+    });
+    expect(appendMessage).toHaveBeenCalledTimes(1);
+    expect(appendMessage).toHaveBeenCalledWith(result);
+  });
+
+  it("does not append when the provider already wrote the current attempt assistant", () => {
+    const appendMessage = vi.fn();
+
+    const result = maybeAppendExternalAbortAssistantFallback({
+      externalAbort: true,
+      timedOut: false,
+      currentAttemptAssistant: makeAssistantMessage(),
+      assistantTexts: ["partial answer"],
+      provider: "openai",
+      modelId: "gpt-5.4",
+      modelApi: "openai-responses",
+      appendMessage,
+    });
+
+    expect(result).toBeUndefined();
+    expect(appendMessage).not.toHaveBeenCalled();
+  });
+
+  it("does not append for empty partials, timeouts, or non-external aborts", () => {
+    const cases = [
+      { externalAbort: true, timedOut: false, assistantTexts: ["  "] },
+      { externalAbort: true, timedOut: true, assistantTexts: ["partial answer"] },
+      { externalAbort: false, timedOut: false, assistantTexts: ["partial answer"] },
+    ];
+
+    for (const testCase of cases) {
+      const appendMessage = vi.fn();
+      const result = maybeAppendExternalAbortAssistantFallback({
+        ...testCase,
+        provider: "openai",
+        modelId: "gpt-5.4",
+        modelApi: "openai-responses",
+        appendMessage,
+      });
+
+      expect(result).toBeUndefined();
+      expect(appendMessage).not.toHaveBeenCalled();
+    }
+  });
+});
 
 describe("resolvePromptBuildHookResult", () => {
   function createLegacyOnlyHookRunner() {

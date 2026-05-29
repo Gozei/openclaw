@@ -98,15 +98,6 @@ type TranscriptAppendResult = {
   error?: string;
 };
 
-type AbortOrigin = "rpc" | "stop-command";
-
-type AbortedPartialSnapshot = {
-  runId: string;
-  sessionId: string;
-  text: string;
-  abortOrigin: AbortOrigin;
-};
-
 type ChatAbortRequester = {
   connId?: string;
   deviceId?: string;
@@ -1288,11 +1279,6 @@ function appendAssistantTranscriptMessage(params: {
   agentId?: string;
   createIfMissing?: boolean;
   idempotencyKey?: string;
-  abortMeta?: {
-    aborted: true;
-    origin: AbortOrigin;
-    runId: string;
-  };
 }): TranscriptAppendResult {
   const transcriptPath = resolveTranscriptPath({
     sessionId: params.sessionId,
@@ -1327,65 +1313,7 @@ function appendAssistantTranscriptMessage(params: {
     label: params.label,
     content: params.content,
     idempotencyKey: params.idempotencyKey,
-    abortMeta: params.abortMeta,
   });
-}
-
-function collectSessionAbortPartials(params: {
-  chatAbortControllers: Map<string, ChatAbortControllerEntry>;
-  chatRunBuffers: Map<string, string>;
-  runIds: ReadonlySet<string>;
-  abortOrigin: AbortOrigin;
-}): AbortedPartialSnapshot[] {
-  const out: AbortedPartialSnapshot[] = [];
-  for (const [runId, active] of params.chatAbortControllers) {
-    if (!params.runIds.has(runId)) {
-      continue;
-    }
-    const text = params.chatRunBuffers.get(runId);
-    if (!text || !text.trim()) {
-      continue;
-    }
-    out.push({
-      runId,
-      sessionId: active.sessionId,
-      text,
-      abortOrigin: params.abortOrigin,
-    });
-  }
-  return out;
-}
-
-function persistAbortedPartials(params: {
-  context: Pick<GatewayRequestContext, "logGateway">;
-  sessionKey: string;
-  snapshots: AbortedPartialSnapshot[];
-}) {
-  if (params.snapshots.length === 0) {
-    return;
-  }
-  const { storePath, entry } = loadSessionEntry(params.sessionKey);
-  for (const snapshot of params.snapshots) {
-    const sessionId = entry?.sessionId ?? snapshot.sessionId ?? snapshot.runId;
-    const appended = appendAssistantTranscriptMessage({
-      message: snapshot.text,
-      sessionId,
-      storePath,
-      sessionFile: entry?.sessionFile,
-      createIfMissing: true,
-      idempotencyKey: `${snapshot.runId}:assistant`,
-      abortMeta: {
-        aborted: true,
-        origin: snapshot.abortOrigin,
-        runId: snapshot.runId,
-      },
-    });
-    if (!appended.ok) {
-      params.context.logGateway.warn(
-        `chat.abort transcript append failed: ${appended.error ?? "unknown error"}`,
-      );
-    }
-  }
 }
 
 function createChatAbortOps(context: GatewayRequestContext): ChatAbortOps {
@@ -1502,7 +1430,6 @@ function abortChatRunsForSessionKeyWithPartials(params: {
   context: GatewayRequestContext;
   ops: ChatAbortOps;
   sessionKey: string;
-  abortOrigin: AbortOrigin;
   stopReason?: string;
   requester: ChatAbortRequester;
 }) {
@@ -1518,13 +1445,6 @@ function abortChatRunsForSessionKeyWithPartials(params: {
       unauthorized: matchedSessionRuns > 0,
     };
   }
-  const authorizedRunIdSet = new Set(authorizedRunIds);
-  const snapshots = collectSessionAbortPartials({
-    chatAbortControllers: params.context.chatAbortControllers,
-    chatRunBuffers: params.context.chatRunBuffers,
-    runIds: authorizedRunIdSet,
-    abortOrigin: params.abortOrigin,
-  });
   const runIds: string[] = [];
   for (const runId of authorizedRunIds) {
     const res = abortChatRunById(params.ops, {
@@ -1536,15 +1456,7 @@ function abortChatRunsForSessionKeyWithPartials(params: {
       runIds.push(runId);
     }
   }
-  const res = { aborted: runIds.length > 0, runIds, unauthorized: false };
-  if (res.aborted) {
-    persistAbortedPartials({
-      context: params.context,
-      sessionKey: params.sessionKey,
-      snapshots,
-    });
-  }
-  return res;
+  return { aborted: runIds.length > 0, runIds, unauthorized: false };
 }
 
 function nextChatSeq(context: { agentRunSeq: Map<string, number> }, runId: string) {
@@ -1720,7 +1632,6 @@ export const chatHandlers: GatewayRequestHandlers = {
         context,
         ops,
         sessionKey: rawSessionKey,
-        abortOrigin: "rpc",
         stopReason: "rpc",
         requester,
       });
@@ -1750,26 +1661,11 @@ export const chatHandlers: GatewayRequestHandlers = {
       return;
     }
 
-    const partialText = context.chatRunBuffers.get(runId);
     const res = abortChatRunById(ops, {
       runId,
       sessionKey: rawSessionKey,
       stopReason: "rpc",
     });
-    if (res.aborted && partialText && partialText.trim()) {
-      persistAbortedPartials({
-        context,
-        sessionKey: rawSessionKey,
-        snapshots: [
-          {
-            runId,
-            sessionId: active.sessionId,
-            text: partialText,
-            abortOrigin: "rpc",
-          },
-        ],
-      });
-    }
     respond(true, {
       ok: true,
       aborted: res.aborted,
@@ -1902,7 +1798,6 @@ export const chatHandlers: GatewayRequestHandlers = {
         context,
         ops: createChatAbortOps(context),
         sessionKey: rawSessionKey,
-        abortOrigin: "stop-command",
         stopReason: "stop",
         requester: resolveChatAbortRequester(client),
       });

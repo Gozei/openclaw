@@ -1,6 +1,7 @@
 import fs from "node:fs/promises";
 import os from "node:os";
 import type { AgentMessage } from "@mariozechner/pi-agent-core";
+import type { AssistantMessage } from "@mariozechner/pi-ai";
 import {
   createAgentSession,
   DefaultResourceLoader,
@@ -299,6 +300,100 @@ export {
 };
 
 const MAX_BTW_SNAPSHOT_MESSAGES = 100;
+const EXTERNAL_ABORT_TRANSCRIPT_SETTLE_TIMEOUT_MS =
+  process.env.OPENCLAW_TEST_FAST === "1" ? 250 : 1_000;
+
+function createZeroAssistantUsage(): NonNullable<AssistantMessage["usage"]> {
+  return {
+    input: 0,
+    output: 0,
+    cacheRead: 0,
+    cacheWrite: 0,
+    totalTokens: 0,
+    cost: {
+      input: 0,
+      output: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+      total: 0,
+    },
+  };
+}
+
+function resolveExternalAbortFallbackText(assistantTexts: readonly string[]): string {
+  return assistantTexts
+    .map((text) => text.trim())
+    .filter(Boolean)
+    .join("\n\n")
+    .trim();
+}
+
+export function maybeAppendExternalAbortAssistantFallback(params: {
+  externalAbort: boolean;
+  timedOut: boolean;
+  currentAttemptAssistant?: AssistantMessage;
+  assistantTexts: readonly string[];
+  provider: string;
+  modelId: string;
+  modelApi: string;
+  appendMessage: (message: AssistantMessage) => unknown;
+  now?: number;
+}): AssistantMessage | undefined {
+  if (!params.externalAbort || params.timedOut || params.currentAttemptAssistant) {
+    return undefined;
+  }
+
+  const text = resolveExternalAbortFallbackText(params.assistantTexts);
+  if (!text) {
+    return undefined;
+  }
+
+  const message: AssistantMessage = {
+    role: "assistant",
+    content: [{ type: "text", text }],
+    timestamp: params.now ?? Date.now(),
+    stopReason: "aborted",
+    usage: createZeroAssistantUsage(),
+    api: params.modelApi,
+    provider: params.provider,
+    model: params.modelId,
+  };
+  params.appendMessage(message);
+  return message;
+}
+
+async function waitForExternalAbortTranscriptSettle(params: {
+  settlePromise: Promise<void> | null;
+  runId: string;
+  sessionId: string;
+}): Promise<void> {
+  if (!params.settlePromise) {
+    return;
+  }
+
+  let timeout: NodeJS.Timeout | undefined;
+  const outcome = await Promise.race([
+    params.settlePromise
+      .then(() => "settled" as const)
+      .catch((err) => {
+        log.warn(
+          `external abort settle failed: runId=${params.runId} sessionId=${params.sessionId} err=${String(err)}`,
+        );
+        return "errored" as const;
+      }),
+    new Promise<"timed_out">((resolve) => {
+      timeout = setTimeout(() => resolve("timed_out"), EXTERNAL_ABORT_TRANSCRIPT_SETTLE_TIMEOUT_MS);
+    }),
+  ]);
+  if (timeout) {
+    clearTimeout(timeout);
+  }
+  if (outcome === "timed_out") {
+    log.warn(
+      `external abort settle timed out: runId=${params.runId} sessionId=${params.sessionId} timeoutMs=${EXTERNAL_ABORT_TRANSCRIPT_SETTLE_TIMEOUT_MS}`,
+    );
+  }
+}
 
 export function resolveUnknownToolGuardThreshold(loopDetection?: {
   enabled?: boolean;
@@ -1069,8 +1164,16 @@ export async function runEmbeddedAttempt(
       }
       const activeSession = session;
       let prePromptMessageCount = activeSession.messages.length;
+      let activeSessionAbortSettle: Promise<void> | null = null;
+      const abortActiveSession = () => {
+        if (!activeSessionAbortSettle) {
+          activeSessionAbortSettle = Promise.resolve(activeSession.abort()).then(() => undefined);
+          activeSessionAbortSettle.catch(() => undefined);
+        }
+        return activeSessionAbortSettle;
+      };
       abortSessionForYield = () => {
-        yieldAbortSettled = Promise.resolve(activeSession.abort());
+        yieldAbortSettled = abortActiveSession();
       };
       queueYieldInterruptForSession = () => {
         queueSessionsYieldInterruptMessage(activeSession);
@@ -1580,7 +1683,7 @@ export async function runEmbeddedAttempt(
           runAbortController.abort(reason);
         }
         abortCompaction();
-        void activeSession.abort();
+        void abortActiveSession();
       };
       idleTimeoutTrigger = (error) => {
         idleTimedOut = true;
@@ -1677,7 +1780,7 @@ export async function runEmbeddedAttempt(
         },
         abort: abortRun,
       };
-      let lastAssistant: AgentMessage | undefined;
+      let lastAssistant: AssistantMessage | undefined;
       let currentAttemptAssistant: EmbeddedRunAttemptResult["currentAttemptAssistant"];
       let attemptUsage: NormalizedUsage | undefined;
       let cacheBreak: ReturnType<typeof completePromptCacheObservation> = null;
@@ -2169,6 +2272,14 @@ export async function runEmbeddedAttempt(
           );
         }
 
+        if (externalAbort && !timedOut && !yieldAborted) {
+          await waitForExternalAbortTranscriptSettle({
+            settlePromise: activeSessionAbortSettle,
+            runId: params.runId,
+            sessionId: params.sessionId,
+          });
+        }
+
         // Capture snapshot before compaction wait so we have complete messages if timeout occurs
         // Check compaction state before and after to avoid race condition where compaction starts during capture
         // Use session state (not subscription) for snapshot decisions - need instantaneous compaction status
@@ -2275,6 +2386,33 @@ export async function runEmbeddedAttempt(
           messagesSnapshot,
           prePromptMessageCount,
         });
+        if (sessionManager) {
+          const activeSessionManager = sessionManager;
+          try {
+            const fallbackAssistant = maybeAppendExternalAbortAssistantFallback({
+              externalAbort,
+              timedOut,
+              currentAttemptAssistant,
+              assistantTexts,
+              provider: params.provider,
+              modelId: params.modelId,
+              modelApi: params.model.api,
+              appendMessage: (message) =>
+                activeSessionManager.appendMessage(
+                  message as Parameters<typeof activeSessionManager.appendMessage>[0],
+                ),
+            });
+            if (fallbackAssistant) {
+              messagesSnapshot = [...messagesSnapshot, fallbackAssistant as AgentMessage];
+              lastAssistant = fallbackAssistant;
+              currentAttemptAssistant = fallbackAssistant;
+            }
+          } catch (err) {
+            log.warn(
+              `failed to persist external abort assistant fallback: runId=${params.runId} sessionId=${params.sessionId} err=${String(err)}`,
+            );
+          }
+        }
         attemptUsage = getUsageTotals();
         cacheBreak = cacheObservabilityEnabled
           ? completePromptCacheObservation({

@@ -81,7 +81,7 @@ afterEach(() => {
 });
 
 describe("chat abort transcript persistence", () => {
-  it("persists run-scoped abort partial with rpc metadata and idempotency", async () => {
+  it("broadcasts run-scoped abort partial without persisting a gateway-injected assistant", async () => {
     const { transcriptPath, sessionId } = await createTranscriptFixture("openclaw-chat-abort-run-");
     const runId = "idem-abort-run-1";
     const respond = vi.fn();
@@ -111,6 +111,17 @@ describe("chat abort transcript persistence", () => {
     const [ok1, payload1] = respond.mock.calls.at(-1) ?? [];
     expect(ok1).toBe(true);
     expect(payload1).toMatchObject({ aborted: true, runIds: [runId] });
+    expect(context.broadcast).toHaveBeenCalledWith(
+      "chat",
+      expect.objectContaining({
+        runId,
+        state: "aborted",
+        message: expect.objectContaining({
+          role: "assistant",
+          content: [{ type: "text", text: "Partial from run abort" }],
+        }),
+      }),
+    );
 
     context.chatAbortControllers.set(runId, createActiveRun("main", { sessionId }));
     context.chatRunBuffers.set(runId, "Partial from run abort");
@@ -124,26 +135,14 @@ describe("chat abort transcript persistence", () => {
     });
 
     const lines = await readTranscriptLines(transcriptPath);
-    const persisted = lines
+    const persistedMessages = lines
       .map((line) => line.message)
-      .filter(
-        (message): message is Record<string, unknown> =>
-          Boolean(message) && message?.idempotencyKey === `${runId}:assistant`,
-      );
+      .filter((message): message is Record<string, unknown> => Boolean(message));
 
-    expect(persisted).toHaveLength(1);
-    expect(persisted[0]).toMatchObject({
-      stopReason: "stop",
-      idempotencyKey: `${runId}:assistant`,
-      openclawAbort: {
-        aborted: true,
-        origin: "rpc",
-        runId,
-      },
-    });
+    expect(persistedMessages).toHaveLength(0);
   });
 
-  it("persists session-scoped abort partials with rpc metadata", async () => {
+  it("broadcasts session-scoped abort partials without transcript injection", async () => {
     const { transcriptPath, sessionId } = await createTranscriptFixture(
       "openclaw-chat-abort-session-",
     );
@@ -176,25 +175,24 @@ describe("chat abort transcript persistence", () => {
     expect(payload.runIds).toEqual(expect.arrayContaining(["run-a", "run-b"]));
 
     const lines = await readTranscriptLines(transcriptPath);
-    const runAPersisted = lines
+    const persistedMessages = lines
       .map((line) => line.message)
-      .find((message) => message?.idempotencyKey === "run-a:assistant");
-    const runBPersisted = lines
-      .map((line) => line.message)
-      .find((message) => message?.idempotencyKey === "run-b:assistant");
+      .filter((message): message is Record<string, unknown> => Boolean(message));
 
-    expect(runAPersisted).toMatchObject({
-      idempotencyKey: "run-a:assistant",
-      openclawAbort: {
-        aborted: true,
-        origin: "rpc",
+    expect(persistedMessages).toHaveLength(0);
+    expect(context.broadcast).toHaveBeenCalledWith(
+      "chat",
+      expect.objectContaining({
         runId: "run-a",
-      },
-    });
-    expect(runBPersisted).toBeUndefined();
+        state: "aborted",
+        message: expect.objectContaining({
+          content: [{ type: "text", text: "Session abort partial" }],
+        }),
+      }),
+    );
   });
 
-  it("persists /stop partials with stop-command metadata", async () => {
+  it("broadcasts /stop partials without transcript injection", async () => {
     const { transcriptPath, sessionId } = await createTranscriptFixture("openclaw-chat-stop-");
     const respond = vi.fn();
     const context = createChatAbortContext({
@@ -226,18 +224,21 @@ describe("chat abort transcript persistence", () => {
     expect(payload).toMatchObject({ aborted: true, runIds: ["run-stop-1"] });
 
     const lines = await readTranscriptLines(transcriptPath);
-    const persisted = lines
+    const persistedMessages = lines
       .map((line) => line.message)
-      .find((message) => message?.idempotencyKey === "run-stop-1:assistant");
+      .filter((message): message is Record<string, unknown> => Boolean(message));
 
-    expect(persisted).toMatchObject({
-      idempotencyKey: "run-stop-1:assistant",
-      openclawAbort: {
-        aborted: true,
-        origin: "stop-command",
+    expect(persistedMessages).toHaveLength(0);
+    expect(context.broadcast).toHaveBeenCalledWith(
+      "chat",
+      expect.objectContaining({
         runId: "run-stop-1",
-      },
-    });
+        state: "aborted",
+        message: expect.objectContaining({
+          content: [{ type: "text", text: "Partial from /stop" }],
+        }),
+      }),
+    );
   });
 
   it("skips run-scoped transcript persistence when partial text is blank", async () => {
